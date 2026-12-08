@@ -1,0 +1,162 @@
+name: merge-happy
+# The one merge workflow (Lou, 2026-12-07; V-1207-18, V-1207-19, V-1207-20; earth-616-hq/core-jarvis#1678): a PR labelled
+# `merge:happy` merges once Happy's verdict is APPROVE on its head and CI is green. There is no room-merge any more: no
+# `room:merge` label, no `Room:` body line, no principal-reviewer path.
+#
+# It merges only when every one of these holds; otherwise it does nothing and the run log says why:
+#   a. the PR is open, not a draft, from a branch in this repo, and carries `merge:happy` (or the old `merge:hq`, read as
+#      it through 2026-12-25);
+#   b. it touches no hand-merge path (the `handMerge` globs in core-jarvis team/config/approvals.json on main, read through
+#      the contents API: workflows, secrets, approvals.json, Happy's own files; Lou merges those by hand), never this
+#      workflow file itself, and no box script (team/addons/discussion/box/: SWAT Command merges those and posts the install
+#      paste). A renamed file counts under its previous name too (core-product#1790). If approvals.json can't be read, or
+#      lists no handMerge glob, nothing is merged: a failed read never counts as a pass;
+#   c. Happy's latest verdict comment, `[happy][hogan]: Happy verdict: APPROVE · head <sha7>` (Hogan) or
+#      `[happy][live]: Happy verdict: APPROVE · head <sha7>` (the live session: Lou, the VCC, JJ, Groky B), names the head
+#      commit. Both only from login louisli for now (open question: which logins may post [happy][live]); REJECT and
+#      SEND BACK are not APPROVE;
+#   d. CI on the head is green: at least one check run, every check run done as success, neutral or skipped (this
+#      workflow's own and would-auto-merge aside), and no failing or pending commit status;
+#   e. the merge order holds (core-jarvis#1274): a PR whose body has a `Merge after: #n` line (or `owner/repo#n`; several
+#      refs, comma or space separated) isn't merged while a PR it names is still open. The line's label is `mergeAfter` in
+#      core-jarvis team/config/merge-gate.json on main (unreadable: nothing merged). Only `.` and `..` path segments in a
+#      ref are refused, so a repo like `.github` passes (toc-logs#140).
+# It never checks out the PR's code: everything is read through the API, so pull_request_target stays safe.
+# Its token is a personal one, not GITHUB_TOKEN: a merge by GITHUB_TOKEN starts no workflow, and main's CI must run.
+# Merge commits only.
+#
+# One file, byte-identical in every repo it covers: earth-616-hq/core-jarvis (tests/mergeHappy.test.ts tests the script
+# below), core-product, toc-logs, toc-switch-runner, and projectll/j-benchmark-testing-ai-models, debater-ko and danger-room.
+on:
+  pull_request_target:
+    types: [labeled, synchronize, ready_for_review]
+  schedule:
+    - cron: "7,22,37,52 * * * *"   # a verdict or CI that lands after the label: one sweep of the labelled PRs every 15 minutes
+  # No pull_request_review trigger: it would run the PR's own copy of this file, with the token, so a PR could change
+  # the rules it is merged by. pull_request_target and schedule run main's copy.
+  workflow_dispatch:
+
+concurrency:
+  group: merge-happy-${{ github.event.pull_request.number || 'sweep' }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  merge:
+    # the check run's name: SELF below skips it, so a run never waits on itself (an unnamed job's check is `merge`,
+    # which read as "CI not green: in_progress - merge" on core-jarvis#940, 2026-11-21; folded in from #961)
+    name: merge-happy
+    if: github.event_name != 'pull_request_target' || github.event.action != 'labeled' || github.event.label.name == 'merge:happy' || github.event.label.name == 'merge:hq'
+    runs-on: [self-hosted, gate]   # the earth-616-hq org runner's gate lane, earth-616-hq/toc-switch-runner: merge jobs start first, on a reserved machine (V-1119-84)
+    timeout-minutes: 10
+    steps:
+      - name: Merge the PR if every rule holds
+        env:
+          GH_TOKEN: ${{ secrets.ROOM_MERGE_TOKEN || secrets.LEDGER_TOKEN }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          set -uo pipefail
+          SELF="merge-happy"
+          [ -n "${GH_TOKEN:-}" ] || { echo "no ROOM_MERGE_TOKEN or LEDGER_TOKEN secret in $REPO: nothing merged"; exit 0; }
+          # Every per-PR read fails soft (core-jarvis#1101): one PR the token can't read prints `#N: not merged: can't read …`
+          # and the sweep goes on to the next; the run stays green. A read that fails never counts as a pass (files: not
+          # known to be free of box scripts, so not merged).
+          ERR=$(mktemp)
+          why_err() { head -c 200 "$ERR" | tr '\n' ' ' | sed 's/ *$//'; }
+          cj() {  # core-jarvis main's file $1, decoded: empty when it can't be read
+            gh api "repos/earth-616-hq/core-jarvis/contents/$1?ref=main" --jq '.content' 2>"$ERR" | base64 -d 2>>"$ERR"
+          }
+          # hand-merge paths: the `handMerge` globs in core-jarvis team/config/approvals.json on main (core-jarvis#1237,
+          # V-1207-20), turned into one regex. `**/` is any folders (or none), `**` anything, `*` anything but a `/`.
+          # Unreadable, or no glob: HAND_PATHS stays empty and nothing is merged.
+          HAND_PATHS=""
+          ACFG=$(cj team/config/approvals.json) || ACFG=""
+          globs=$(jq -r '.paths[]? | select(.handMerge == true) | .glob' <<< "$ACFG" 2>/dev/null) || globs=""
+          if [ -n "$globs" ]; then
+            HAND_PATHS="^($(sed -e 's/[][(){}.+?^$|\\]/\\&/g' -e 's#\*\*/#\x02#g' -e 's/\*\*/\x01/g' -e 's/\*/[^\/]*/g' -e 's/\x01/.*/g' -e 's/\x02/(.*\/)?/g' <<< "$globs" | paste -sd'|'))\$"
+          fi
+          # the line a PR body names its merge order with: `mergeAfter` in core-jarvis team/config/merge-gate.json on main
+          MCFG=$(cj team/config/merge-gate.json) || MCFG=""
+          MERGE_AFTER=$(jq -r '.mergeAfter | strings' <<< "$MCFG" 2>/dev/null) || MERGE_AFTER=""
+          # merge:hq is read as merge:happy through this day (src/labels/names.ts OLD_HQ_UNTIL)
+          OLD_HQ_UNTIL=2026-12-25
+          happy_label() {  # whether labels $1 put the PR on the Happy path
+            [[ ",$1," == *",merge:happy,"* ]] && return 0
+            [[ ",$1," == *",merge:hq,"* ]] && [[ ! "$(TZ=America/New_York date +%F)" > "$OLD_HQ_UNTIL" ]]
+          }
+          verdict() {  # PR $1's latest Happy verdict, [happy][hogan] or [happy][live], from louisli: its first line, or none
+            gh api "repos/$REPO/issues/$1/comments?per_page=100" --paginate | jq -s -r '[.[][] | select((.user.login // "") == "louisli") | select((.body // "") | startswith("[happy][hogan]: Happy verdict: ") or startswith("[happy][live]: Happy verdict: "))]
+              | last | if . == null then "none" else (.body | split("\n")[0]) end'
+          }
+          ci() {  # $1 = head: empty when CI is green, else why not
+            local runs st
+            if ! runs=$(gh api "repos/$REPO/commits/$1/check-runs?per_page=100" --paginate --jq ".check_runs[] | select(.name != \"$SELF\" and .name != \"would-auto-merge\" and .name != \"romeo\") | \"\(.status) \(.conclusion // \"-\") \(.name)\"" 2>"$ERR"); then echo "can't read CI ($(why_err))"
+            elif ! st=$(gh api "repos/$REPO/commits/$1/status" --jq '.statuses | map(.state) | join(",")' 2>"$ERR"); then echo "can't read CI's commit statuses ($(why_err))"
+            elif [ -z "$runs" ]; then echo "no CI on the head yet"
+            elif grep -qvE '^completed (success|neutral|skipped) ' <<< "$runs"; then echo "CI not green: $(grep -vE '^completed (success|neutral|skipped) ' <<< "$runs" | head -3 | tr '\n' ';')"
+            elif [[ ",$st," =~ ,(failure|error|pending), ]]; then echo "a commit status is failing or pending"
+            fi
+          }
+          happy() {  # $1 = PR, $2 = head
+            local pr=$1 head=$2 why="" files v
+            if [ -z "$HAND_PATHS" ]; then why="can't read the hand-merge paths (core-jarvis team/config/approvals.json on main): nothing merged"
+            elif ! files=$(gh api "repos/$REPO/pulls/$pr/files?per_page=100" --paginate --jq '.[] | .filename, (.previous_filename // empty)' 2>"$ERR"); then why="can't read its files ($(why_err))"
+            elif grep -qE '^\.github/workflows/merge-happy\.yml$' <<< "$files"; then why="it changes this workflow: Lou merges it"
+            elif grep -qE "$HAND_PATHS" <<< "$files"; then why="a hand-merge path ($(grep -E "$HAND_PATHS" <<< "$files" | head -2 | tr '\n' ' ')): Lou merges it"
+            elif grep -q '^team/addons/discussion/box/' <<< "$files"; then why="a box script: SWAT Command merges it and posts the install paste"
+            fi
+            if [ -z "$why" ]; then
+              if ! v=$(verdict "$pr" 2>"$ERR"); then why="can't read its comments ($(why_err))"
+              elif [ "$v" = none ] || [ -z "$v" ]; then why="no Happy verdict"
+              elif ! grep -qE '^\[happy\]\[(hogan|live)\]: Happy verdict: APPROVE\b' <<< "$v"; then why="Happy's latest verdict isn't APPROVE"
+              elif ! grep -qE "· head ${head:0:7}([0-9a-f]*)?( |$)" <<< "$v"; then why="Happy's latest verdict isn't on the head"
+              fi
+            fi
+            [ -n "$why" ] || why=$(ci "$head")
+            if [ -n "$why" ]; then echo "#$pr: not merged: $why"; return; fi
+            if gh api -X PUT "repos/$REPO/pulls/$pr/merge" -f merge_method=merge -f sha="$head" --silent; then
+              echo "#$pr: merged at ${head:0:7}"
+              gh api "repos/$REPO/issues/$pr/comments" -f body="Merged by: merge-happy · $(TZ=America/New_York date '+%Y-%m-%d %H:%M') ET · merge:happy, Happy APPROVE on ${head:0:7}, CI green" --silent || true
+            else
+              echo "#$pr: merge refused by GitHub (conflict, or the head moved)"
+            fi
+          }
+          merge_after() {  # PR body $1: empty when every PR its `Merge after:` lines name is closed (or there's none), else why not
+            local refs ref r n st
+            [ -n "$MERGE_AFTER" ] || { echo "can't read mergeAfter (core-jarvis team/config/merge-gate.json on main): nothing merged"; return; }
+            refs=$(awk -v l="$MERGE_AFTER" 'BEGIN { l = tolower(l) } { s = $0; sub(/^[ \t]+/, "", s); if (index(tolower(s), l) == 1) print substr(s, length(l) + 1) }' <<< "$1" | grep -oE '([A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)?)?#[0-9]+' | awk '!seen[$0]++') || return 0
+            for ref in $refs; do
+              r=${ref%#*} n=${ref##*#}
+              case $r in ""|*/*) ;; *) echo "merge after $ref: needs owner/repo#n"; return;; esac  # repo#n with no owner isn't #n here (core-jarvis#1301)
+              [ -n "$r" ] || r=$REPO
+              case "/$r/" in */./*|*/../*) echo "merge after $ref: not a valid ref"; return;; esac  # a . or .. segment would change the API path (core-jarvis#1301); a name that only starts with a dot, like .github, is fine (toc-logs#140)
+              if ! st=$(gh api "repos/$r/issues/$n" --jq .state 2>"$ERR"); then echo "merge after $ref: can't read it ($(why_err))"; return; fi
+              [ "$st" = open ] && { echo "merge after $ref: still open"; return; }
+            done
+            return 0
+          }
+          one() {
+            local pr=$1 meta head body labels branch draft state same
+            meta=$(gh api "repos/$REPO/pulls/$pr" --jq '[.state, (.draft|tostring), .head.sha, .head.ref, (.head.repo.full_name == .base.repo.full_name | tostring), ([.labels[].name] | join(","))] | join("\t")') || { echo "#$pr: unreadable"; return; }
+            IFS=$'\t' read -r state draft head branch same labels <<< "$meta"
+            body=$(gh api "repos/$REPO/pulls/$pr" --jq '.body // ""' 2>"$ERR") || { echo "#$pr: not merged: can't read the PR body ($(why_err))"; return; }
+            local why=""
+            [ "$state" = open ] || why="not open"
+            [ -z "$why" ] && [ "$draft" = false ] || why=${why:-"a draft"}
+            [ -z "$why" ] && [ "$same" = true ] || why=${why:-"from a fork"}
+            [ -z "$why" ] && happy_label "$labels" || why=${why:-"no merge:happy label"}
+            [ -n "$why" ] || why=$(merge_after "$body")  # after the cheap checks: no API reads for a PR skipped anyway (core-jarvis#1301)
+            if [ -n "$why" ]; then echo "#$pr: not merged: $why"; return; fi
+            happy "$pr" "$head"
+          }
+          if [ -n "${PR:-}" ]; then
+            one "$PR"
+          else
+            hp=""
+            for l in merge:happy merge:hq; do hp="$hp $(gh api "repos/$REPO/issues?state=open&labels=$l&per_page=100" --paginate --jq '.[] | select(.pull_request) | .number' 2>"$ERR")" || echo "can't list the $l PRs ($(why_err))"; done
+            for pr in $(printf '%s\n' $hp | sort -un); do one "$pr"; done
+          fi
